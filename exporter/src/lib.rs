@@ -15,46 +15,46 @@ use walkdir::{DirEntry, WalkDir};
 
 use crate::audio::BufferAudioBackend;
 use crate::cli::{FrameSelection, Opt};
-use crate::exporter::Exporter;
+use crate::exporter::{Exporter, MovieExport};
 use crate::progress::ExporterProgress;
 
-/// Captures a screenshot. The resulting image uses straight alpha
-fn take_screenshot(
-    exporter: &Exporter,
-    swf_path: &Path,
-    frames: FrameSelection, // TODO Figure out a way to get framecount before calling take_screenshot, so that we can have accurate progress bars when using --frames all
-    skipframes: u32,
-    progress: &ExporterProgress,
-) -> Result<Vec<(RgbaImage, Vec<f32>)>> {
-    let movie_export = exporter.start_exporting_movie(swf_path)?;
+struct FrameIter {
+    movie_export: MovieExport,
+    i: u32,
+    len: u32,
+}
 
-    let mut result = Vec::new();
-    let totalframes = movie_export.total_frames();
-
-    for i in 0..totalframes {
-        progress.set_message(format!(
-            "{} frame {i}",
-            swf_path.file_stem().unwrap().to_string_lossy()
-        ));
-
-        movie_export.run_frame();
-
-        if i >= skipframes {
-            match movie_export.capture_frame() {
-                Ok(frame) => result.push(frame),
-                Err(e) => {
-                    return Err(anyhow!(
-                        "Unable to capture frame {i} of {swf_path:?}: {e:?}"
-                    ));
-                }
-            }
+impl FrameIter {
+    pub fn new(exporter: &Exporter, swf_path: &Path, skipframes: u32) -> Result<FrameIter> {
+        let movie_export = exporter.start_exporting_movie(swf_path)?;
+        for _ in 0..skipframes {
+            movie_export.run_frame();
         }
 
-        if !matches!(frames, FrameSelection::All) {
-            progress.inc(1);
+        Ok(FrameIter {
+            i: 0,
+            len: movie_export.total_frames(),
+            movie_export,
+        })
+    }
+
+    pub fn len(&self) -> u32 {
+        return self.len;
+    }
+}
+
+impl Iterator for FrameIter {
+    type Item = (RgbaImage, Vec<f32>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.i < self.len {
+            self.i += 1;
+            self.movie_export.run_frame();
+            self.movie_export.capture_frame().ok()
+        } else {
+            None
         }
     }
-    Ok(result)
 }
 
 fn find_files(root: &Path, with_progress: bool) -> Vec<DirEntry> {
@@ -104,12 +104,13 @@ fn capture_single_swf(exporter: &Exporter, opt: &Opt) -> Result<()> {
 
     let progress = ExporterProgress::new(opt, 1);
 
-    let frames = take_screenshot(exporter, &opt.swf, opt.frames, opt.skipframes, &progress)?;
+    let mut frames = FrameIter::new(exporter, &opt.swf, opt.skipframes)?;
+    let frames_len = frames.len();
 
     progress.set_message(opt.swf.file_stem().unwrap().to_string_lossy().into_owned());
 
     if is_single_frame {
-        let (image, _) = frames.first().unwrap();
+        let (image, _) = frames.next().unwrap();
         if opt.output_path == Some(PathBuf::from("-")) {
             let mut bytes: Vec<u8> = Vec::new();
             image
@@ -127,20 +128,20 @@ fn capture_single_swf(exporter: &Exporter, opt: &Opt) -> Result<()> {
             .as_ref()
             .map(|file| hound::WavWriter::create(output.join(file), BufferAudioBackend::WAV_SPEC))
             .transpose()?;
-        let digits = frames.len().to_string().len();
-        for (frame, (image, audio)) in frames.iter().enumerate() {
+        let digits = frames_len.to_string().len();
+        for (frame, (image, audio)) in frames.enumerate() {
             let mut path: PathBuf = (&output).into();
             path.push(format!("{frame:0digits$}.png"));
             image.save(&path)?;
             if let Some(ref mut wav) = wav {
                 for sample in audio {
-                    wav.write_sample(*sample)?;
+                    wav.write_sample(sample)?;
                 }
             }
         }
     }
 
-    let message = if frames.len() == 1 {
+    let message = if frames_len == 1 {
         if !opt.silent {
             Some(format!(
                 "Saved first frame of {} to {}",
@@ -153,7 +154,7 @@ fn capture_single_swf(exporter: &Exporter, opt: &Opt) -> Result<()> {
     } else {
         Some(format!(
             "Saved first {} frames of {} to {}",
-            frames.len(),
+            frames_len,
             opt.swf.to_string_lossy(),
             output.to_string_lossy()
         ))
@@ -180,9 +181,7 @@ fn capture_multiple_swfs(exporter: &Exporter, opt: &Opt) -> Result<()> {
                 .to_string_lossy()
                 .into_owned(),
         );
-        if let Ok(frames) =
-            take_screenshot(exporter, file.path(), opt.frames, opt.skipframes, &progress)
-        {
+        if let Ok(mut frames) = FrameIter::new(exporter, file.path(), opt.skipframes) {
             let mut relative_path = file
                 .path()
                 .strip_prefix(&opt.swf)
@@ -196,7 +195,7 @@ fn capture_multiple_swfs(exporter: &Exporter, opt: &Opt) -> Result<()> {
                 if let Some(parent) = destination.parent() {
                     let _ = create_dir_all(parent);
                 }
-                frames.first().unwrap().0.save(&destination)?;
+                frames.next().unwrap().0.save(&destination)?;
             } else {
                 let mut parent: PathBuf = (&output).into();
                 relative_path.set_extension("");
@@ -210,13 +209,13 @@ fn capture_multiple_swfs(exporter: &Exporter, opt: &Opt) -> Result<()> {
                     })
                     .transpose()?;
                 let digits = frames.len().to_string().len();
-                for (frame, (image, audio)) in frames.iter().enumerate() {
+                for (frame, (image, audio)) in frames.enumerate() {
                     let mut destination = parent.clone();
                     destination.push(format!("{frame:0digits$}.png"));
                     image.save(&destination)?;
                     if let Some(ref mut wav) = wav {
                         for sample in audio {
-                            wav.write_sample(*sample)?;
+                            wav.write_sample(sample)?;
                         }
                     }
                 }
